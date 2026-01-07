@@ -1,90 +1,114 @@
 import express from 'express'
-import { Student } from '../models/Student.js';
-import { Admin } from '../models/Admin.js';
-import jwt from 'jsonwebtoken';
+import { Student } from '../models/Student.js'
+import { Admin } from '../models/Admin.js'
+import jwt from 'jsonwebtoken'
 import bcrypt from 'bcrypt'
-const router = express.Router();
+
+const router = express.Router()
+
+/* ================= LOGIN ================= */
 router.post('/login', async (req, res) => {
-    try{
-    const {username, password, role} = req.body;
-    if(role == 'admin') {
-        const admin = await Admin.findOne({username})
-        if(!admin) {
-            return res.json({message: "admin not registered"})
-        }
-        const validPassword = await bcrypt.compare(password, admin.password)
-        if(!validPassword) {
-            return res.json({message: "wrong password"})
-        }
-        const token = jwt.sign({username: admin.username, role: 'admin'}, process.env.Admin_Key)
-        res.cookie('token', token, {httpOnly: true, secure: true})
-        return res.json({login:true, role: 'admin'})
-    } else if(role === 'student') {
-        const student = await Student.findOne({username})
-        if(!student) {
-            return res.json({message: "student not registered"})
-        }
-        const validPassword = await bcrypt.compare(password, student.password)
-        if(!validPassword) {
-            return res.json({message: "wrong password"})
-        }
-        const token = jwt.sign({username: student.username, role: 'student'}, process.env.Student_Key)
-        res.cookie('token', token, {httpOnly: true, secure: true})
-        return res.json({login:true, role: 'student'})
-    } else {
+  try {
+    const { username, password, role } = req.body
 
+    if (!username || !password || !role) {
+      return res.status(400).json({ message: 'Missing fields' })
     }
-    } catch(er) {
-        res.json(er)
+
+    let user
+    let secret
+
+    if (role === 'admin') {
+      user = await Admin.findOne({ username })
+      secret = process.env.ADMIN_KEY
+    } else if (role === 'student') {
+      user = await Student.findOne({ username })
+      secret = process.env.STUDENT_KEY
+    } else {
+      return res.status(400).json({ message: 'Invalid role' })
     }
+
+    if (!user) {
+      return res.status(404).json({ message: `${role} not registered` })
+    }
+
+    const isMatch = await bcrypt.compare(password, user.password)
+    if (!isMatch) {
+      return res.status(401).json({ message: 'Wrong password' })
+    }
+
+    if (!secret) {
+      console.error('JWT secret missing')
+      return res.status(500).json({ message: 'JWT secret missing' })
+    }
+
+    const token = jwt.sign(
+      { id: user._id, username: user.username, role },
+      secret,
+      { expiresIn: '1d' }
+    )
+
+    res.cookie('token', token, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: false, // true in production
+      maxAge: 24 * 60 * 60 * 1000
+    })
+
+    res.json({ login: true, role })
+
+  } catch (err) {
+    console.error('Login error:', err)
+    res.status(500).json({ message: 'Server error' })
+  }
 })
+
+/* ================= VERIFY ADMIN ================= */
 const verifyAdmin = (req, res, next) => {
-    const token = req.cookies.token;
-    if(!token) {
-        return res.json({message : "Invalid Admin"})
-    } else {
-        jwt.verify(token, process.env.Admin_Key, (err, decoded) => {
-            if(err) {
-                return res.json({message: "Invalid token"})
-            } else {
-                req.username = decoded.username;
-                req.role = decoded.role;
-                next()
-            }
-        })
+  const token = req.cookies.token
+  if (!token) return res.status(401).json({ message: 'Unauthorized' })
+
+  jwt.verify(token, process.env.ADMIN_KEY, (err, decoded) => {
+    if (err || decoded.role !== 'admin') {
+      return res.status(403).json({ message: 'Admin access denied' })
     }
+    req.user = decoded
+    next()
+  })
 }
 
+/* ================= VERIFY USER ================= */
 const verifyUser = (req, res, next) => {
-    const token = req.cookies.token;
-    if(!token) {
-        return res.json({message : "Invalid User"})
-    } else {
-        jwt.verify(token, process.env.Admin_Key, (err, decoded) => {
-            if(err) {
-                jwt.verify(token, process.env.Student_Key, (err, decoded) => {
-                    if(err) {
-                        return res.json({message: "Invalid token"})
-                    } else {
-                        req.username = decoded.username;
-                        req.role = decoded.role;
-                        next()
-                    }
-                })
-            } else {
-                req.username = decoded.username;
-                req.role = decoded.role;
-                next()
-            }
-        })
+  const token = req.cookies.token
+  if (!token) return res.status(401).json({ message: 'Unauthorized' })
+
+  // Try admin token
+  jwt.verify(token, process.env.ADMIN_KEY, (err, decoded) => {
+    if (!err && decoded.role === 'admin') {
+      req.user = decoded
+      return next()
     }
+
+    // Try student token
+    jwt.verify(token, process.env.STUDENT_KEY, (err2, decoded2) => {
+      if (err2 || decoded2.role !== 'student') {
+        return res.status(403).json({ message: 'Invalid token' })
+      }
+      req.user = decoded2
+      next()
+    })
+  })
 }
 
-router.get('/verify',verifyUser, (req, res) => {
-    return res.json({login: true, role: req.role})
+/* ================= VERIFY ROUTE ================= */
+router.get('/verify', verifyUser, (req, res) => {
+  res.json({ login: true, role: req.user.role })
 })
+
+/* ================= LOGOUT ================= */
 router.get('/logout', (req, res) => {
-    res.clearCookie('token')
-    return res.json({logout : true})
+  res.clearCookie('token')
+  res.json({ logout: true })
 })
-export { router as AdminRouter,verifyAdmin}
+
+export { router as AdminRouter, verifyAdmin, verifyUser }
